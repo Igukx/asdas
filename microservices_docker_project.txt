@@ -1,0 +1,286 @@
+# Microservices Docker Project
+
+**Descrição:** Projeto prático com 2 microsserviços (api + web) e banco Postgres, orquestrado com `docker-compose`. Pronto para rodar localmente e para melhorar / subir na nuvem.
+
+---
+
+## Estrutura de arquivos
+
+```
+microservices-docker-project/
+├── api/
+│   ├── Dockerfile
+│   ├── package.json
+│   ├── package-lock.json
+│   └── src/
+│       └── index.js
+├── web/
+│   ├── Dockerfile
+│   ├── package.json
+│   ├── package-lock.json
+│   └── src/
+│       └── index.js
+├── docker-compose.yml
+├── .env.example
+└── README.md
+```
+
+---
+
+## Arquivos (copie cada arquivo para o seu respectivo caminho)
+
+--- `docker-compose.yml` ---
+```yaml
+version: '3.8'
+
+services:
+  api:
+    build: ./api
+    container_name: ms_api
+    env_file: .env
+    environment:
+      - PORT=${API_PORT}
+      - DATABASE_URL=${DATABASE_URL}
+    ports:
+      - "${API_PORT}:${API_PORT}"
+    depends_on:
+      - db
+    networks:
+      - ms-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:${API_PORT}/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  web:
+    build: ./web
+    container_name: ms_web
+    env_file: .env
+    environment:
+      - API_URL=http://api:${API_PORT}
+    ports:
+      - "${WEB_PORT}:80"
+    depends_on:
+      - api
+    networks:
+      - ms-network
+
+  db:
+    image: postgres:15
+    container_name: ms_db
+    volumes:
+      - db_data:/var/lib/postgresql/data
+    env_file: .env
+    environment:
+      - POSTGRES_USER=${POSTGRES_USER}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
+      - POSTGRES_DB=${POSTGRES_DB}
+    networks:
+      - ms-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  db_data:
+
+networks:
+  ms-network:
+    driver: bridge
+```
+
+--- `.env.example` ---
+```
+# API
+API_PORT=3000
+
+# WEB
+WEB_PORT=8080
+
+# Postgres
+POSTGRES_USER=postgres
+POSTGRES_PASSWORD=postgres
+POSTGRES_DB=msdb
+DATABASE_URL=postgresql://postgres:postgres@db:5432/msdb
+```
+
+--- `api/Dockerfile` ---
+```dockerfile
+FROM node:18-alpine
+WORKDIR /usr/src/app
+COPY package*.json ./
+RUN npm ci --only=production
+COPY . .
+EXPOSE 3000
+CMD ["node", "src/index.js"]
+```
+
+--- `api/package.json` ---
+```json
+{
+  "name": "ms-api",
+  "version": "1.0.0",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js"
+  },
+  "dependencies": {
+    "express": "^4.18.2",
+    "pg": "^8.10.0"
+  }
+}
+```
+
+--- `api/src/index.js` ---
+```js
+const express = require('express');
+const { Client } = require('pg');
+
+const app = express();
+const port = process.env.PORT || 3000;
+const databaseUrl = process.env.DATABASE_URL || 'postgresql://postgres:postgres@db:5432/msdb';
+
+app.use(express.json());
+
+app.get('/health', (req, res) => res.json({ status: 'ok' }));
+
+app.get('/users', async (req, res) => {
+  // Exemplo simples: tenta conectar ao banco e retorna lista fake
+  try {
+    const client = new Client({ connectionString: databaseUrl });
+    await client.connect();
+    // só demonstração: não cria tabela aqui — em produção crie migrações
+    const result = await client.query('SELECT NOW() as now');
+    await client.end();
+    return res.json({ users: [{ id: 1, name: 'Toshiro' }], db_time: result.rows[0].now });
+  } catch (err) {
+    console.error('DB error', err.message);
+    return res.status(500).json({ error: 'DB connection failed' });
+  }
+});
+
+app.listen(port, () => console.log(`API running on port ${port}`));
+```
+
+--- `web/Dockerfile` ---
+```dockerfile
+# build stage
+FROM node:18-alpine as build
+WORKDIR /app
+COPY package*.json ./
+RUN npm ci
+COPY . .
+RUN npm run build
+
+# production stage
+FROM nginx:stable-alpine
+COPY --from=build /app/build /usr/share/nginx/html
+EXPOSE 80
+CMD ["nginx", "-g", "daemon off;"]
+```
+
+--- `web/package.json` ---
+```json
+{
+  "name": "ms-web",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "start": "node src/index.js",
+    "build": "node src/build.js"
+  },
+  "dependencies": {}
+}
+```
+
+> Observação: para manter o projeto leve, o frontend aqui é um "static site" simples gerado por um script Node (em vez de React). Você pode substituir por um app React/Next facilmente.
+
+--- `web/src/index.js` ---
+```js
+// servidor de dev (não usado em produção)
+const http = require('http');
+const port = process.env.PORT || 3001;
+http.createServer((req, res) => {
+  res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+  res.end(`
+    <html>
+      <head><meta charset="utf-8"><title>MS Web</title></head>
+      <body>
+        <h1>Microservices Demo</h1>
+        <p>API: <a href="/api/users">/api/users</a></p>
+      </body>
+    </html>
+  `);
+}).listen(port, () => console.log(`Dev web server on ${port}`));
+```
+
+--- `web/src/build.js` ---
+```js
+const fs = require('fs');
+const out = `
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>Microservices Demo</title>
+  </head>
+  <body>
+    <h1>Microservices Demo</h1>
+    <p>API endpoint: <a href="/users">/users</a> (proxied in compose)</p>
+  </body>
+</html>
+`;
+fs.mkdirSync('build', { recursive: true });
+fs.writeFileSync('build/index.html', out);
+console.log('Build finished');
+```
+
+--- `README.md` ---
+```md
+# Microservices Docker Project
+
+Projeto exemplo com 2 serviços (api + web) e banco Postgres, orquestrado por Docker Compose.
+
+## Pré-requisitos
+- Docker e Docker Compose instalados
+
+## Como usar
+1. Copie `.env.example` para `.env` e ajuste se necessário:
+   ```bash
+   cp .env.example .env
+   ```
+
+2. Subir os serviços:
+   ```bash
+   docker compose up --build -d
+   ```
+
+3. Verificar logs:
+   ```bash
+   docker compose logs -f
+   ```
+
+4. Testar endpoints:
+   - Frontend: http://localhost:8080
+   - API: http://localhost:3000/health
+   - API users: http://localhost:3000/users
+
+## Melhorias sugeridas
+- Adicionar migrations para o Postgres (Flyway/Knex/TypeORM)
+- Substituir frontend por React/Vue
+- Adicionar CI/CD (GitHub Actions) e push para Docker Hub/ECR
+- Adicionar TLS/HTTPS com Traefik
+
+```
+
+---
+
+Se quiser, eu posso:
+- transformar esse conjunto de arquivos em um repositório Git pronto (com commits). 
+- gerar um `Dockerfile` de frontend em React ao invés do static.
+- adicionar CI (GitHub Actions) e instruções para deploy em ECS/ECR.
+
+Diga qual dessas opções você quer que eu faça em seguida que eu já sigo para ajustar o projeto.
